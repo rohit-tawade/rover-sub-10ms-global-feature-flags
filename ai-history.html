@@ -3,7 +3,7 @@
 <p>Author: Rohit Tawade. Prepared 24 December 2026 at Dhruv Chaudhari's request.</p>
 <h2>How AI was used</h2>
 <ul>
-<li>An AI assistant (Muse) helped draft and structure the design document and sanity-check capacity math.</li>
+<li>An AI assistant (ChatGPT) helped draft and structure the design document and sanity-check capacity math.</li>
 <li>Prompts covered: requirements/assumptions, why not remote evaluation, capacity calculations, architecture (SDK, control plane, relays), consistency model, failure modes, rollout/rollback, security, observability/SLOs, cost estimate, tradeoffs, build order and testing.</li>
 <li>Key decisions reviewed by Rohit: in-process SDK evaluation, single-writer control plane with monotonic versions, transactional outbox, streaming push via regional relays, fail-static behaviour, signed snapshots/deltas.</li>
 <li>Rohit has not built this exact system in production; background is Kubernetes/cloud operations on AWS/Azure/GCP with Terraform and Prometheus/Grafana.</li>

@@ -1,436 +1,404 @@
 # Sub-10ms Global Feature Flags
 
-**Candidate:** Rohit Tawade  
-**Challenge:** Serve 1M feature-flag evaluations per second worldwide, with updates propagating in under 2 seconds and zero regional outages if a cloud region fails.  
-**Deliverable:** System design document
+**Challenge 3 — Rover design challenge**
+Author: Rohit Tawade (DevOps / SRE / Cloud Engineer)
+
+Serve **1M feature-flag evaluations per second worldwide**, with flag updates
+propagating globally in **under 2 seconds**, and **zero evaluation outage if
+an entire cloud region fails**.
 
 ---
 
-## 1. Executive summary
+## TL;DR
 
-The core decision is to **never evaluate a flag over the network on the request path**.
+The core decision: **never evaluate a flag over the network.**
 
-Every application process embeds a lightweight SDK with an in-memory, immutable snapshot of flag rules. Evaluation is a local hash-map lookup plus deterministic bucketing: typically **microseconds**, not milliseconds. The hard problem therefore moves from read latency to **safe, fast, global distribution of small rule changes**.
+Evaluation happens **in-process**, inside an SDK embedded in the application,
+against a local in-memory copy of the flag configuration. A local hash lookup
+takes microseconds, so the 10ms budget is met with orders of magnitude to
+spare, and evaluation keeps working even if every backend we own is down.
 
-Design in one line:
+That turns a hard problem (1M rps global API at p99 < 10ms) into an easier
+one: **distributing small, versioned configuration updates to many SDK
+instances quickly and reliably.** Config changes are rare (humans toggling
+flags), tiny (kilobytes), and can be pushed over long-lived streaming
+connections through regional relay tiers.
 
-> A strongly consistent control plane publishes versioned, signed flag snapshots to a multi-region distribution layer; SDKs stream deltas, atomically swap immutable snapshots, evaluate locally, and keep serving the last known good snapshot through any regional or network failure.
-
-This gives:
-
-- **Evaluation latency:** p99 well under 10 ms, normally < 0.1 ms in-process.
-- **Throughput:** 1M evaluations/sec is trivially partitioned across application instances; no central read bottleneck.
-- **Propagation:** push-based streaming with a 2-second SLO, backed by polling and CDN snapshot fallback.
-- **Regional failure:** data plane has no dependency on a single region; SDKs fail static on last known good config.
-- **Safety:** versioning, signing, staged rollout, automatic rollback, audit log, and kill switches.
+```mermaid
+flowchart LR
+    subgraph CP["Control plane (one primary region)"]
+        UI[Admin UI / API] --> DB[(Postgres<br/>flags + audit log)]
+        DB --> PUB[Change publisher<br/>outbox pattern]
+    end
+    PUB --> BUS{{Global pub/sub<br/>per-environment topics}}
+    BUS --> R1[Relay tier<br/>us-east]
+    BUS --> R2[Relay tier<br/>eu-west]
+    BUS --> R3[Relay tier<br/>ap-south]
+    BUS --> R4[Relay tier<br/>ap-southeast]
+    BUS --> R5[Relay tier<br/>sa-east]
+    R1 -. SSE/gRPC stream .-> SDK1[SDK in app<br/>local cache + eval]
+    R2 -. SSE/gRPC stream .-> SDK2[SDK in app<br/>local cache + eval]
+    R3 -. SSE/gRPC stream .-> SDK3[SDK in app<br/>local cache + eval]
+    SDK1 --> APP1[Application code<br/>flag evaluation: local, ~µs]
+```
 
 ---
 
-## 2. Requirements and assumptions
+## 1. Requirements and assumptions
 
-### Functional requirements
-
-1. Create, update, archive feature flags.
-2. Target by environment, user/account attributes, percentage rollout, allow/deny lists, geography, app version, and custom segments.
-3. Support boolean flags first; design extends to string/number/JSON variants.
-4. Deterministic evaluation: same user + flag + salt gives same bucket during a rollout.
-5. SDKs for backend services, web, and mobile. Backend is the primary path for 1M evals/sec.
-6. Audit every change: who, what, before/after, reason, approval.
-7. Emergency kill switch per flag and per environment.
-
-### Non-functional requirements
+### Given
 
 | Requirement | Target |
-|---|---:|
-| Evaluation throughput | 1,000,000 evals/sec globally |
-| Evaluation latency | p99 < 10 ms; design target p99 < 1 ms local |
-| Update propagation | p99 < 2 seconds from publish to SDKs |
-| Availability of evaluation | 99.99%+; no regional outage from one cloud region failure |
-| Consistency | Eventual for data plane; monotonic versions; no rollback to older version |
-| Durability | No acknowledged flag change is lost |
-| Freshness visibility | Operators can see version, propagation lag, SDK fleet adoption |
+|---|---|
+| Evaluation throughput | 1M evaluations/sec, worldwide |
+| Evaluation latency | p99 < 10ms ("sub-10ms") |
+| Update propagation | < 2s, worldwide |
+| Availability | Zero regional outage if a cloud region fails |
 
-### Assumptions
+### Assumptions I am making (and would confirm with the team)
 
-- Flag count is moderate: 1k–100k flags per environment. Rules are small compared with user data.
-- Evaluation context is supplied by caller; SDK does not fetch user profiles.
-- Most evaluations are server-side. Browser/mobile use same model with CDN-delivered snapshots and stricter payload limits.
-- A flag change is rare compared with evaluations: write:read ratio is extremely low. Optimise reads and distribution, not write throughput.
+1. **Evaluations are reads, updates are rare.** Flags are toggled by humans
+   or deploy pipelines — say ≤ 10 updates/minute at peak across all
+   projects, versus 1M evaluations/sec. This read/write asymmetry is what
+   the whole design exploits.
+2. **Scale of configuration:** up to ~5,000 flags per environment, a handful
+   of environments (prod/staging/dev) per project, ~200 projects. One
+   environment's full config is a few MB of JSON (math in §3).
+3. **SDK instances:** ~100,000 application instances worldwide embedding the
+   SDK (servers, plus optionally mobile/web clients with a restricted key).
+   At 1M eval/sec that is only ~10 eval/sec per instance on average; hot
+   services will do far more, which is fine because evaluation is local CPU.
+4. **Targeting context stays local.** Evaluation needs user attributes
+   (user ID, plan, country). Evaluating locally means those attributes never
+   leave the customer's process — good for privacy and latency.
+5. **Eventual consistency is acceptable for ≤ 2s.** During propagation,
+   different instances may briefly see different flag values. This is
+   inherent to any <2s global system (speed of light alone: ~150–300ms
+   intercontinental RTT) and is standard for feature flags. What we *do*
+   guarantee is monotonicity: an instance never goes backwards to an older
+   version (see §5).
+6. **A stale flag is better than a crashed app.** If we cannot reach the
+   control plane, SDKs keep serving the last known config indefinitely
+   (fail-static), rather than erroring.
+
+### Non-goals
+
+- Experimentation/statistics platform (assignment logging hooks are provided,
+  analysis is out of scope).
+- Per-evaluation billing-grade metering (we aggregate counters instead, §9).
 
 ---
 
-## 3. Capacity estimation
+## 2. Why not a remote evaluation API?
 
-### Evaluation path
+Worth stating explicitly, because it is the obvious first design:
 
-1M evals/sec sounds large for a central API, but small when local:
+- 1M rps of remote calls means every application request pays a network hop:
+  even same-region, p99 network + TLS + LB + service time makes a 10ms
+  budget fragile, and cross-region calls blow it entirely.
+- Egress: ~300 bytes/evaluation (request context + response) × 1M/sec
+  ≈ 300 MB/s ≈ 2.4 Gbps sustained, ~780 TB/month of egress. Egress cost
+  alone would dwarf everything else in this design.
+- Availability coupling: if the flag service is down, every customer's app
+  either blocks or needs fallback logic anyway — at which point you have
+  built the local cache, so you may as well evaluate from it.
 
-- If average app instance does 1,000 evals/sec, need 1,000 instances.
-- If average instance does 10,000 evals/sec, need 100 instances.
-- Each evaluation: map lookup, rule match, MurmurHash/xxHash bucket, return variant. At ~1–5 microseconds CPU, 1M/sec needs roughly 1–5 CPU cores globally for hashing logic, spread across the fleet.
+Local evaluation removes all three problems at once. This is also how mature
+flag platforms (LaunchDarkly, Split, Flagsmith self-hosted relay) work.
 
-Conclusion: **do not build a central evaluation service**. It would add network latency, tail latency, cost, and a regional failure domain for no benefit.
+---
 
-### Snapshot size
+## 3. Capacity math
 
-Assume 10,000 flags, average compiled rule size 500 bytes:
+**Evaluation (local):**
+- In-memory map lookup + rule evaluation + MurmurHash3 bucketing:
+  ~1–10 µs per evaluation on one core. A single instance can do
+  >100k eval/sec/core, so 1M/sec globally is trivially spread across the
+  fleet. p99 evaluation latency is dominated by the host app, not us.
 
-- Raw snapshot ≈ 5 MB.
-- Compressed with zstd/gzip ≈ 0.5–1.5 MB depending on repetition.
-- Delta for one flag change ≈ a few KB.
+**Configuration size:**
+- Average flag: key, variations, targeting rules, rollout % ≈ 500 bytes JSON.
+- 5,000 flags ≈ 2.5 MB raw, ~300–500 KB gzipped. A full snapshot download
+  is cheap; we only need it on SDK start or after a version gap.
+- A single-flag delta update: ~0.5–2 KB.
 
-SDK memory: two snapshots during atomic swap ≈ 10 MB raw worst case. Acceptable for backend; for edge/browser, send environment/project-scoped subsets.
+**Update fan-out:**
+- 100,000 SDK instances × 2 KB delta = 200 MB total egress per update,
+  split across 5 regions ≈ 40 MB per region per update. At 10 updates/min
+  peak that is ~7 MB/s per region — negligible for a small relay fleet.
+- Connections are the real resource: 100k long-lived streams ÷ 5 regions
+  = 20k connections/region. A single Go relay node comfortably holds
+  50k+ idle SSE/gRPC connections (mostly idle, small buffers), so 3 nodes
+  per region gives N+1 redundancy with huge headroom.
 
-### Propagation fan-out
+**Propagation latency budget (target < 2s, p95):**
 
-Assume 10,000 SDK instances connected by streaming:
+| Stage | Budget |
+|---|---|
+| Write commit in Postgres | ~50 ms |
+| Outbox publisher → global pub/sub | ~50 ms |
+| Cross-region pub/sub delivery | 300–800 ms |
+| Relay → SDK push (existing connection) | ~50 ms |
+| SDK applies delta, swaps cache pointer | < 5 ms |
+| **Total typical** | **~0.5–1.0 s** |
 
-- One delta of 2 KB to 10,000 SDKs = 20 MB egress per change.
-- Even 100 changes/day = 2 GB/day fan-out. Negligible.
-- Connection count is the real scaling unit: 10k–100k long-lived streams, handled by regional gateway fleets with horizontal scaling.
+The dominant term is physics (intercontinental links), not compute. 2s is
+achievable with streaming push; it would *not* be achievable with client
+polling at any sane interval (polling every 1s from 100k instances =
+100k rps of mostly-empty responses, and still ~1s average staleness).
 
 ---
 
 ## 4. Architecture
 
-```mermaid
-flowchart LR
-  Admin[Admin UI / API / Terraform] --> CP[Control Plane API]
-  CP --> DB[(Strongly consistent DB<br/>flag definitions + audit)]
-  CP --> Publisher[Snapshot Publisher]
-  Publisher --> Log[Versioned change log<br/>Kafka / Kinesis / PubSub]
-  Log --> R1[Region A distribution]
-  Log --> R2[Region B distribution]
-  Log --> R3[Region C distribution]
-  R1 --> CDN[CDN snapshot store<br/>signed immutable versions]
-  R2 --> CDN
-  R3 --> CDN
-  R1 --> SDK1[SDK in app instances]
-  R2 --> SDK2[SDK in app instances]
-  R3 --> SDK3[SDK in app instances]
-  SDK1 --> Eval[Local evaluation<br/>in-memory snapshot]
-  SDK2 --> Eval
-  SDK3 --> Eval
-  Eval --> Metrics[Exposure + health metrics<br/>async, sampled]
-  Metrics --> Obs[Observability / SLO dashboards]
-```
+### 4.1 SDK (the data plane)
 
-### Components
+- Embedded library (Go/Java/Node/Python/…), initialised with an SDK key and
+  environment.
+- On start: downloads a **full versioned snapshot** of the environment's
+  flags from the nearest relay (or CDN-cached snapshot as fallback), loads
+  it into an immutable in-memory structure.
+- Opens a **long-lived streaming connection** (SSE over HTTP/2, or gRPC)
+  to the regional relay and applies **delta updates** as they arrive.
+- Evaluation API is synchronous and local:
+  `flags.bool("new-checkout", userContext, defaultValue)`.
+- Cache swaps are atomic pointer swaps — evaluations never lock and never
+  see a half-applied update.
+- If the stream drops: exponential backoff + jitter reconnect; meanwhile
+  keep evaluating from cache. If the SDK has *never* loaded a snapshot,
+  return the caller-supplied default and log loudly.
+- Percentage rollouts use **consistent bucketing**:
+  `bucket = murmur3(flagKey + ":" + userId) % 100000`, so a user stays in
+  the same bucket as rollout % grows, and every instance agrees without
+  coordination.
 
-#### 4.1 Control plane
+### 4.2 Control plane
 
-- Stateless API behind load balancer, deployed in at least 3 regions, active-passive or active-active with single-writer semantics per environment.
-- Stores flag definitions, targeting rules, segments, approvals, audit events.
-- Database choice: PostgreSQL with synchronous standby / Aurora Global / Spanner-class store. Flag writes are low volume; correctness and auditability matter more than write scale.
-- Every publish creates a new immutable `config_version` for the environment. Versions are monotonic integers plus content hash.
+- Admin UI + API for creating/editing flags, targeting rules, rollouts,
+  kill switches. Deployed in **one primary region** (writes are rare;
+  a single writer per environment keeps versioning trivially correct, §5).
+- **Postgres** stores flags, environments, projects, and an append-only
+  **audit log** (who changed what, when, before/after). Every write
+  increments a **monotonic version number per environment** in the same
+  transaction.
+- **Transactional outbox:** the same DB transaction writes an outbox row;
+  a publisher process streams outbox rows to the global pub/sub. This
+  guarantees we never commit a flag change without publishing it, and never
+  publish an uncommitted change — no dual-write inconsistency.
+- Snapshots are materialised to object storage (S3/GCS) per version, signed
+  (§8), and served via CDN as a bootstrap/fallback path.
 
-#### 4.2 Snapshot publisher
+### 4.3 Distribution: pub/sub + regional relays
 
-- Compiles human rules into an evaluation-optimised representation:
-  - flag key → rules, variations, rollout buckets, salt, prerequisites, kill-switch state.
-  - Precompute segment membership logic where possible; keep attribute predicates simple and fast.
-- Validates schema, prerequisite cycles, percentage totals, duplicate keys, payload size.
-- Signs snapshot/delta with Ed25519. SDK verifies signature before applying.
-- Writes immutable snapshot to object storage + CDN: `snapshots/{env}/{version}.json.zst`, plus `latest` pointer per region.
-- Emits delta event to change log with `from_version`, `to_version`, changed flags, hash, signature.
+- A **global pub/sub** layer carries delta events (e.g. Kafka with
+  cross-region replication, or a managed equivalent; the exact product
+  matters less than: per-environment ordering, at-least-once delivery,
+  replay from a version offset).
+- **Relay tier per region** (stateless Go service on Kubernetes): subscribes
+  to pub/sub, maintains the current snapshot per environment in memory, and
+  fans deltas out to connected SDKs. Relays are the shock absorber between
+  "one event on the bus" and "20k SDK connections in this region."
+- SDKs find their relay via **anycast / GeoDNS** (`stream.flags.example.com`
+  resolves to the nearest healthy region). If a region dies, DNS/anycast
+  shifts new connections to the next region automatically.
+- **Kill-switch priority lane:** emergency flag flips are published on a
+  separate high-priority topic that relays process ahead of normal deltas,
+  targeting < 500ms propagation. (In practice all deltas are fast; the lane
+  protects us during a burst of bulk changes.)
 
-#### 4.3 Regional distribution layer
+### 4.4 Deployment shape (my home turf)
 
-Each region has:
-
-- Stream gateways (gRPC server-streaming / WebSocket / SSE) for SDK delta push.
-- Snapshot cache backed by object storage/CDN.
-- Health and adoption reporting endpoint.
-
-SDK connects to nearest healthy region. If that region fails, SDK reconnects to next region with jittered backoff. Evaluation never blocks on reconnect.
-
-#### 4.4 SDK data plane
-
-SDK responsibilities:
-
-1. On startup: load last known good snapshot from local disk cache if present; evaluate immediately; then fetch latest snapshot.
-2. Maintain streaming connection for deltas; fallback to polling every 5–15 seconds with ETag/`If-None-Match` if streaming unavailable.
-3. Apply delta only if `to_version > current_version`, signature valid, hash matches. Build new immutable snapshot off to the side, then atomic pointer swap.
-4. Evaluate locally with no locks on read path: read current snapshot reference, lookup flag, evaluate rules, deterministic bucket.
-5. Emit async metrics: evaluation counts by flag/variation, snapshot version, propagation lag, errors. Sample exposure events; never block evaluation on telemetry.
-6. Fail static: on any fetch/stream failure, keep serving last known good. If no snapshot ever loaded, return caller-supplied default and report unhealthy.
-
----
-
-## 5. Evaluation algorithm
-
-```text
-evaluate(flag_key, context, default):
-  snapshot = current_snapshot_atomic_read()
-  flag = snapshot.flags.get(flag_key)
-  if flag is missing or flag.kill_switch_on:
-      return default / off variation
-
-  for rule in flag.rules_in_priority_order:
-      if rule matches context attributes:
-          return rule.variation
-
-  bucket = hash(flag.salt + flag_key + context.bucketing_key) % 10000
-  return variation whose cumulative rollout range contains bucket
-```
-
-Details:
-
-- Bucketing key: user ID, account ID, device ID, or anonymous ID depending on flag config. Consistent hashing prevents flicker when percentage increases: users already in 10% stay in when rollout grows to 20% if ranges expand monotonically.
-- Use 10,000 buckets for 0.01% rollout granularity.
-- Attribute matching supports eq/neq/in/not-in, numeric/date comparisons, semver comparison, regex with timeout/size limits, geo and segment membership.
-- Prerequisites: flag A depends on flag B; evaluate B first with cycle detection at publish time and depth limit at runtime.
-- Evaluation must be pure and allocation-light. Precompile regexes and rule structures at snapshot load, not per evaluation.
-
-Latency budget:
-
-| Step | Typical cost |
-|---|---:|
-| Snapshot reference read | nanoseconds |
-| Hash-map lookup | < 1 µs |
-| Rule matching | 1–10 µs |
-| Hash bucketing | < 1 µs |
-| Total | < 0.1 ms typical, p99 < 1 ms |
-
-This leaves huge headroom under the 10 ms requirement, even on loaded hosts.
+- Kubernetes (EKS/GKE/AKS — design is cloud-agnostic) per region, Terraform
+  for the regional stacks, ArgoCD/GitOps for deploys, Prometheus + Grafana
+  for observability (§9). Relays are stateless and horizontally scalable on
+  connection count, not CPU.
 
 ---
 
-## 6. Update propagation under 2 seconds
+## 5. Consistency model
 
-Propagation path and budget:
-
-| Stage | Budget |
-|---|---:|
-| Control plane commit + publish event | 100 ms |
-| Snapshot compile + sign + store | 200 ms |
-| Cross-region change-log replication | 300 ms |
-| Regional gateway fan-out | 200 ms |
-| SDK receive + verify + atomic swap | 100 ms |
-| Safety margin / retries | 1,100 ms |
-| **Total** | **< 2,000 ms p99** |
-
-Mechanisms:
-
-1. **Push first:** long-lived gRPC/WebSocket/SSE streams. Delta is tiny; gateways fan out immediately.
-2. **Polling fallback:** SDK polls regional endpoint every 5 sec normally, 1 sec for 30 sec after reconnect. Polling alone is not the primary 2-sec path.
-3. **CDN snapshot fallback:** if stream and regional API fail, SDK fetches signed snapshot from CDN/object storage in another region.
-4. **Version vectors in heartbeat:** SDK reports current version; gateway can push missing deltas or instruct full snapshot fetch if gap too large.
-5. **No head-of-line blocking:** per-connection bounded queues. Slow SDK is disconnected and resyncs from snapshot rather than delaying others.
-
-Ordering: SDKs apply only monotonic versions. If delta `v42` arrives before `v41`, SDK requests missing delta or full snapshot `v42`; it never applies out of order and never goes backwards.
+- **Single writer per environment** (the control plane primary region)
+  assigns each change a strictly increasing version: v1041, v1042, …
+- Deltas carry `(environment, version, changes[])`. SDKs apply a delta only
+  if `version == current + 1`. If there is a **gap** (missed event,
+  reconnect), the SDK requests a fresh snapshot instead of guessing —
+  self-healing, no partial state.
+- SDKs **ignore versions ≤ current**, so duplicate or out-of-order delivery
+  (at-least-once pub/sub) is harmless. An instance's view only moves forward.
+- Result: **eventual consistency with monotonic reads per instance**, and a
+  bounded staleness of ~2s in normal operation. Two instances may disagree
+  for up to ~2s after a change; no instance ever flaps backwards.
+- If the primary region is lost: evaluations are unaffected (SDKs serve
+  from cache; relays in other regions keep streaming the last known state).
+  *Writes* pause until we promote a standby control plane in another region
+  (Postgres replica + publisher failover, target < 5 min, rehearsed). I
+  accept paused writes during a regional disaster in exchange for never
+  having split-brain flag versions — flag *changes* during an outage are
+  exactly when you least want ambiguity. (A kill switch flipped just before
+  the region died has already propagated; one flipped during the outage
+  waits for failover. This is the main tradeoff of the design, see §11.)
 
 ---
 
-## 7. Regional failure and availability
+## 6. Failure modes
 
-Failure cases:
+| Failure | Behaviour | User impact |
+|---|---|---|
+| One relay node dies | SDKs reconnect to another node (LB), cache serves meanwhile | None |
+| Entire region dies | Anycast/GeoDNS moves SDK streams to next region; SDKs evaluate from local cache during reconnect | None for evaluation; updates may take the long path |
+| Pub/sub partition | Relays serve last known snapshot; SDKs keep evaluating; on heal, version-gap detection triggers snapshot resync | Flags stale, apps fine |
+| Control plane down | No new flag changes; evaluation unaffected | None for evaluation |
+| Bad flag config pushed | Schema validation at write time; staged rollout of the *config itself* to canary SDKs first; one-click rollback = publish previous version as a new version | Contained, reversible in seconds |
+| SDK bug / poison delta | SDK validates schema + signature before applying; invalid delta ignored, previous cache kept, alert fired | None |
+| Thundering herd after outage | Reconnect backoff + jitter; snapshots served from CDN, not origin; relays shed load by serving snapshot-only mode | Gradual recovery |
+| Clock skew | Ordering uses version numbers, never wall-clock timestamps | None |
 
-| Failure | Behaviour |
+The design principle: **evaluation availability is decoupled from everything
+else.** The only way evaluation fails is if the host application itself is
+down — which is precisely "zero regional outage" for the flag system.
+
+---
+
+## 7. Rollout and rollback
+
+Two different things, both supported:
+
+1. **Flag rollouts (product):** percentage rollouts with consistent
+   bucketing, targeting rules (plan, country, user segment), scheduled
+   changes, and prerequisite flags. Ramp 1% → 10% → 50% → 100% with
+   automatic halt if error-rate guardrails (fed from §9 metrics) trip.
+2. **Config safety (platform):** every change is versioned and auditable;
+   rollback is republishing the previous snapshot as a new version, which
+   propagates through the same <2s path. Dangerous changes can be staged:
+   publish to internal/canary environments first, then prod.
+
+---
+
+## 8. Security
+
+- **SDK keys are scoped:** server-side keys (full flag set for one
+  environment) vs client-side keys (only flags explicitly marked
+  client-visible — never leak internal targeting rules to browsers/mobile).
+- **Signed snapshots and deltas** (Ed25519): SDKs verify signatures before
+  applying, so a compromised CDN or MITM cannot inject flag values.
+- TLS everywhere; relay connections authenticated by SDK key, rate-limited
+  per key.
+- **RBAC + approval workflow** in the control plane (e.g. prod changes need
+  a second approver), full audit log, SSO for admins.
+- **Privacy:** user attributes are evaluated locally and never transmitted;
+  the only telemetry leaving the SDK is aggregated counters (§9), with no
+  user IDs.
+
+---
+
+## 9. Observability and SLOs
+
+Per-evaluation logging at 1M/sec would be its own big-data problem, so SDKs
+emit **aggregated counters** every 30s (evaluations per flag per variation,
+evaluation latency histogram, current config version, stream state) —
+sampled further for very hot flags. Pipeline: SDK → regional collector →
+Prometheus/OTel → Grafana; alerting on the SLOs below.
+
+| SLO | Target |
 |---|---|
-| One cloud region down | SDKs keep evaluating from memory; streams reconnect to another region; control plane fails over; no evaluation outage |
-| Control plane down | Existing flags keep evaluating; changes pause; kill switch via pre-signed emergency path / secondary region |
-| Change log lag | SDKs serve slightly stale config; lag alerts fire; polling/CDN fallback catches up |
-| Bad flag publish | Validation, staged rollout, canary SDK cohort, automatic rollback to previous version as new version |
-| SDK host restart | Disk cache loads last known good instantly; then syncs latest |
-| Network partition | Partitioned SDKs fail static; on heal, version check resyncs; monotonic versions prevent split-brain rollback |
-| CDN/object store issue | Streaming deltas continue; regional caches serve snapshots |
+| Evaluation latency (SDK-local) | p99 < 10ms (expect < 1ms) |
+| Evaluation availability | 99.99% (bounded by host app) |
+| Update propagation (write → 99% of SDKs) | p95 < 2s |
+| Config freshness (SDKs on latest version) | > 99% within 5s of a change |
+| Control plane write availability | 99.9% (writes may pause in regional disaster) |
 
-Key principle: **availability of evaluation is decoupled from availability of change**. A region failure may delay new flag changes; it must not change answers for existing evaluations or take down product traffic.
-
-Multi-region layout:
-
-- Minimum 3 regions across continents, e.g. ap-south-1 / Mumbai, eu-west-1 / Ireland, us-east-1 / N. Virginia, adjusted to user base.
-- Distribution layer active-active in all regions.
-- Control plane single-writer per environment with automated failover; writes are rare, so failover RTO of minutes is acceptable, RPO zero for acknowledged writes.
-- Snapshots replicated to object storage in every region plus CDN.
+Key dashboards/alerts: propagation lag per region, % SDKs on stale version,
+relay connection count and reconnect rate, snapshot resync rate (a spike
+means we're dropping deltas), kill-switch propagation time.
 
 ---
 
-## 8. Consistency model
+## 10. Rough cost estimate
 
-- **Writes:** linearisable per environment through control plane DB transaction. Publish is atomic: definition + audit + version increment in one transaction, then outbox pattern emits change event.
-- **Reads/evaluations:** eventual consistency across SDK fleet, bounded by propagation SLO. Two users may briefly see different variations during the <2 sec window; acceptable for feature flags and explicitly documented.
-- **Monotonic reads per SDK:** an SDK never moves to an older version.
-- **Deterministic bucketing:** same context sees stable variation for a given version; rollout increases are monotonic for included users.
-- **Kill switch:** treated as highest-priority publish; still versioned and signed. For true emergencies, SDKs also accept a separately signed kill-switch delta on a priority stream.
+At the stated scale (100k SDK instances, 5 regions):
 
-If a use case needs strict consistency, e.g. billing entitlement or security revocation, it should not rely solely on feature flags; use authoritative service check. Flags are for rollout and experimentation, not access control.
-
----
-
-## 9. Data model
-
-```json
-{
-  "environment": "production",
-  "version": 42,
-  "published_at": "2026-12-21T08:00:00Z",
-  "flags": {
-    "new_checkout": {
-      "salt": "nc-2026-12",
-      "kill_switch": false,
-      "variations": ["off", "on"],
-      "rules": [
-        {"if": {"country": {"in": ["IN"]}, "app_version": {"semver_gte": "5.2.0"}},
-         "rollout": {"bucket_by": "user_id", "weights": {"off": 9000, "on": 1000}}}
-      ],
-      "default_rollout": {"bucket_by": "user_id", "weights": {"off": 10000, "on": 0}}
-    }
-  },
-  "content_hash": "sha256:...",
-  "signature": "ed25519:..."
-}
-```
-
-Storage:
-
-- Relational DB: projects, environments, flags, rules, segments, users/roles, approvals, audit log.
-- Object storage: immutable snapshots and deltas by version.
-- Change log: publish events for distribution and replay.
-- Metrics store: evaluation counts, exposure events, SDK version adoption, propagation lag histograms.
-
----
-
-## 10. APIs
-
-Control plane:
-
-```http
-POST /v1/projects/{project}/environments/{env}/flags
-PATCH /v1/flags/{flag_key}
-POST /v1/flags/{flag_key}/publish        # creates new config version
-POST /v1/flags/{flag_key}/kill-switch
-GET  /v1/flags/{flag_key}/audit
-```
-
-Distribution:
-
-```http
-GET /v1/stream?env=production&since_version=41     # SSE/gRPC/WebSocket deltas
-GET /v1/snapshots/production/latest               # signed snapshot, ETag = version+hash
-GET /v1/snapshots/production/42
-POST /v1/sdk/heartbeat                            # version, region, SDK version, lag
-```
-
-SDK:
-
-```python
-client = FeatureFlags(sdk_key=..., environment="production")
-enabled = client.bool_variation("new_checkout", context, default=False)
-```
-
-SDK keys are environment-scoped, read-only for data plane, rotatable, and never allow flag mutation. Server SDK keys differ from browser/mobile keys; client-side snapshots contain only flags marked client-visible, with no sensitive targeting data.
-
----
-
-## 11. Security
-
-- TLS everywhere; mTLS optional for server SDKs in regulated environments.
-- Signed snapshots/deltas; SDK pins public keys with rotation support.
-- RBAC: viewer, editor, approver, admin. Production publish can require approval and reason/ticket link.
-- Audit log immutable and exported to SIEM.
-- Secrets in KMS/Secrets Manager; SDK keys hashed at rest; instant revocation.
-- Attribute privacy: evaluation context stays in app process. Telemetry sends flag key, variation, version, coarse dimensions; user IDs hashed/sampled only if exposure analysis requires it and consent allows.
-- Abuse controls: rate limits on control plane, payload size limits, regex complexity limits, publish validation to prevent ReDoS or snapshot bloat.
-- Supply chain: signed SDK releases, SBOM, dependency scanning.
-
----
-
-## 12. Observability and SLOs
-
-Golden signals per component plus flag-specific metrics:
-
-- Evaluation: count, latency histogram, default-return rate, unknown-flag rate.
-- Propagation: publish-to-gateway lag, gateway-to-SDK lag, SDK version adoption %, stale SDK count by version age.
-- Distribution: connected streams per region, disconnects, delta fan-out latency, snapshot fetch errors.
-- Control plane: publish success/failure, validation failures, approval latency.
-- Business safety: error rate and latency by flag variation to detect bad rollout; automatic rollback triggers.
-
-SLOs and alerts:
-
-| SLO | Alert |
+| Component | Estimate/month |
 |---|---|
-| p99 propagation < 2 sec | Page if p99 > 2 sec for 5 min or any SDK stale > 60 sec at scale |
-| Evaluation p99 < 10 ms | Ticket/page depending on default-return rate |
-| Default-return rate < 0.1% | Page if spike after publish |
-| SDK fleet on latest version > 99% within 10 sec | Investigate regional distribution |
+| Relay fleet: 5 regions × 3 nodes (small VMs / k8s nodes) | ~$1,500 |
+| Control plane (API + Postgres + publisher, primary + standby) | ~$800 |
+| Pub/sub (managed Kafka or equivalent, low throughput) | ~$600 |
+| Object storage + CDN snapshot serving | ~$200 |
+| Telemetry pipeline + metrics storage | ~$700 |
+| **Total** | **~$3,800/month** |
 
-Dashboards show version timeline: publish time, regional arrival, SDK adoption curve, rollback events.
-
----
-
-## 13. Rollout safety and operations
-
-1. **Staged config rollout:** new snapshot first to internal/canary SDK cohort, then 1%, 10%, 100% of SDK instances by instance hash, with automatic halt on error/default-rate regression. Note: this stages config delivery; user-facing percentage rollout is separate flag logic.
-2. **Automatic rollback:** republishes previous content as a new higher version. Never decrement version.
-3. **Kill switch drill:** game-days for region failure, bad publish, stream gateway loss, CDN failure.
-4. **Capacity:** gateway fleets autoscale on connections and fan-out; load test at 3× expected SDK connections and 1M evals/sec aggregate in SDK benchmark.
-5. **Backpressure:** telemetry pipeline sampled and async; evaluation path never waits on metrics.
-6. **Runbooks:** stale SDKs, propagation lag, bad flag, compromised SDK key, region evacuation.
-
-Deployment: Kubernetes per region, Terraform-managed, GitOps delivery, PodDisruptionBudgets, multi-AZ nodes, health-based DNS/traffic shifting. This matches a standard AWS/Azure/GCP platform setup: EKS/AKS/GKE, Helm, ArgoCD, Prometheus/Grafana, OpenTelemetry tracing for control/distribution planes.
+The point of the estimate: because evaluation is local and updates are tiny,
+cost scales with **number of SDK instances and regions**, not with the
+1M evaluations/sec. A remote-evaluation design would spend more than this
+total on egress alone (§2).
 
 ---
 
-## 14. Alternatives considered
+## 11. Tradeoffs and alternatives considered
 
-### Central evaluation API
-
-Rejected. Adds network RTT and tail latency to every evaluation, creates hot partition and regional dependency, costs more, and still needs caching to hit sub-10ms globally. Local evaluation is simpler and faster.
-
-### Polling only
-
-Rejected as primary mechanism. To guarantee <2 sec propagation, polling interval must be <2 sec for every SDK, creating thundering herds and waste. Polling remains fallback.
-
-### CDN-only snapshots
-
-Good fallback, insufficient alone: CDN invalidation and client poll timing make p99 <2 sec hard to guarantee. Use CDN for immutable snapshots, streaming for deltas.
-
-### Database replication to every app
-
-Rejected. Couples app fleet to DB topology, schema, and failure modes. Signed snapshots are portable across clouds and languages.
-
-### Edge workers evaluation
-
-Useful for browser/edge use cases and can complement SDKs, but server-side local SDK is lower latency and avoids per-evaluation edge cost. Same snapshot format can power edge evaluation where needed.
-
----
-
-## 15. Trade-offs and risks
-
-- **Eventual consistency window:** up to 2 seconds where SDKs disagree. Mitigated by monotonic versions, deterministic bucketing, and documenting flags as rollout controls, not security controls.
-- **Snapshot size growth:** too many flags/rules bloat SDK memory and startup. Mitigated by flag lifecycle/archival, project/environment scoping, compression, delta updates, payload budgets in CI.
-- **Client-side exposure:** browser/mobile snapshots are visible to users. Mitigated by client-visible flag filtering and never putting secrets or sensitive segments in client snapshots.
-- **Bad targeting logic:** a wrong rule can enable a feature for everyone. Mitigated by validation, preview/test contexts, approvals, staged delivery, kill switch, auto-rollback.
-- **Stream connection scale:** many idle connections need careful gateway tuning, heartbeat, load-balancer timeouts. Mitigated by regional fleets, connection draining, jittered reconnect, polling fallback.
-- **Clock skew:** do not rely on wall-clock for ordering; use monotonic versions. Timestamps only for observability and scheduled rollouts with server-side publish.
+1. **Single-writer control plane vs multi-region active-active writes.**
+   Chose single-writer: trivially correct monotonic versioning, no conflict
+   resolution. Cost: writes pause during a primary-region disaster (failover
+   < 5 min). Active-active would need CRDTs or last-writer-wins with vector
+   clocks and risks divergent flag states — a bad failure mode for a kill
+   switch. Revisit only if write availability becomes a hard requirement.
+2. **Streaming push (SSE/gRPC) vs polling.** Push wins on propagation
+   latency and total request volume; costs us long-lived connection
+   management (heartbeats, reconnect storms — mitigated in §6). Polling is
+   kept only as a degraded fallback for restricted networks.
+3. **Full snapshot in every SDK vs per-flag fetch.** Snapshot is a few
+   hundred KB compressed and makes evaluation purely local; per-flag fetch
+   reintroduces network latency and cache-miss storms. Snapshot wins at
+   this config size; if flags per environment grew to ~100k, I'd shard
+   snapshots by flag namespace.
+4. **Build vs buy.** In a real job I'd first evaluate LaunchDarkly/Split/
+   Flagsmith: this design deliberately mirrors their proven architecture.
+   Building is justified by cost at scale, data-residency, or embedding
+   requirements — not by novelty.
 
 ---
 
-## 16. Testing strategy
+## 12. What I would build first
 
-- SDK unit tests: bucketing stability, rule matching, semver, prerequisites, kill switch, default behaviour.
-- Property tests: rollout monotonicity, percentage distribution within tolerance, no version regression.
-- Contract tests: snapshot schema compatibility across SDK versions; old SDK ignores unknown fields safely.
-- Load tests: 1M evals/sec aggregate benchmark; gateway fan-out to 100k simulated SDKs; publish storm.
-- Chaos tests: kill region, kill gateways, delay change log, corrupt delta, expired signature, CDN outage; assert evaluations continue on last known good.
-- Propagation test: synthetic SDKs in each region measure publish-to-apply latency continuously; SLO burn alerts.
-- Security tests: tampered snapshot rejected, revoked SDK key rejected, client snapshot contains no server-only flags.
+**Week 1 (MVP that proves the core):**
+- Postgres schema (projects, environments, flags, versions, audit, outbox)
+  + control-plane API with validation and RBAC stub.
+- Snapshot generation + signing; delta publisher from the outbox.
+- One relay service (Go) with SSE streaming, in-memory snapshot, fan-out.
+- One SDK (Go or Node) with local evaluation, consistent bucketing,
+  version-gap resync, fail-static behaviour.
+- Load test: simulate 100k SDK connections and a flag flip; measure
+  propagation p95 and evaluation p99. Dashboards for the §9 SLOs.
+
+**Next:** multi-region relays + anycast, kill-switch lane, canary config
+rollout, client-side keys, more SDK languages, guardrail auto-halt.
+
+**Later (only if scale demands):** active-active writes, snapshot sharding,
+per-evaluation event streaming for experimentation, edge-worker evaluation
+for browser clients.
 
 ---
 
-## 17. Implementation plan
+## 13. Testing strategy (brief)
 
-**Phase 1 — MVP:** control plane CRUD + audit, snapshot publisher, object storage/CDN, polling SDK for one language, local evaluation, metrics.  
-**Phase 2 — Streaming:** regional gateways, delta protocol, heartbeat/adoption, kill switch, staged config rollout, auto-rollback.  
-**Phase 3 — Scale/hardening:** multi-region active distribution, SDKs for major languages, browser/mobile scoped snapshots, approvals, Terraform provider, experimentation/exposure analytics.  
-**Phase 4 — Advanced:** scheduled rollouts, segment sync, edge evaluation, anomaly detection on variation metrics.
+- **Unit/property tests** for bucketing (stability, distribution) and delta
+  application (gap/duplicate/out-of-order handling).
+- **Chaos drills:** kill a relay region during load test; partition pub/sub;
+  verify zero evaluation errors and bounded staleness. Game-day the control
+  plane failover quarterly.
+- **Load tests** at 2× stated scale for connections and fan-out before
+  launch; propagation latency measured end-to-end with synthetic SDKs in
+  each region continuously (canary probes), not just in tests.
 
 ---
 
-## 18. Conclusion
+## 14. AI-use note
 
-The winning design is boring in the right places: local evaluation, immutable versioned snapshots, signed deltas, push distribution with polling/CDN fallback, and fail-static SDKs. It meets 1M evaluations/sec and sub-10ms latency by removing the network from evaluation, meets sub-2-second propagation with streaming fan-out, and survives regional failure because no region is on the evaluation path.
-
-The main engineering discipline is operational: validation, staged rollout, observability of propagation/adoption, kill switches, and rollback. Feature flags are a production change mechanism; treat every publish like a deployment.
+Transparently, as requested: I used an AI assistant (ChatGPT) to help draft
+and structure this document and to sanity-check the capacity math, the same
+way I use Copilot/Gemini/Claude in my daily DevOps work. The architecture
+choices, tradeoffs, and numbers are ones I can explain and defend in the
+walkthrough, and I have not built this exact system in production — my
+background is operating Kubernetes/cloud platforms (AWS/Azure/GCP,
+Terraform, Prometheus/Grafana), which is where the deployment and
+observability sections come from. Happy to walk through my AI history and
+any section in depth.
