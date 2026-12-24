@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>AI History - Rover Challenge 3</title></head><body>
+<h1>AI History — Rover Challenge 3: Sub-10ms Global Feature Flags</h1>
+<p>Author: Rohit Tawade. Prepared 24 December 2026 at Dhruv Chaudhari's request.</p>
+<h2>How AI was used</h2>
+<ul>
+<li>An AI assistant (Muse) helped draft and structure the design document and sanity-check capacity math.</li>
+<li>Prompts covered: requirements/assumptions, why not remote evaluation, capacity calculations, architecture (SDK, control plane, relays), consistency model, failure modes, rollout/rollback, security, observability/SLOs, cost estimate, tradeoffs, build order and testing.</li>
+<li>Key decisions reviewed by Rohit: in-process SDK evaluation, single-writer control plane with monotonic versions, transactional outbox, streaming push via regional relays, fail-static behaviour, signed snapshots/deltas.</li>
+<li>Rohit has not built this exact system in production; background is Kubernetes/cloud operations on AWS/Azure/GCP with Terraform and Prometheus/Grafana.</li>
+</ul>
+<h2>Conversation summary</h2>
+<p>Rohit picked Challenge 3 on 21 December 2026, asked for a design document, reviewed the draft sections, submitted it in this repository, and offered a walkthrough. On 24 December Dhruv asked for the AI history in HTML format alongside the design document; this file is that history.</p>
+</body></html>
